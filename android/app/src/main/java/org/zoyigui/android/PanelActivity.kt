@@ -1,0 +1,154 @@
+package org.zoyigui.android
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Bundle
+import android.util.Base64
+import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
+import com.hoho.android.usbserial.driver.UsbSerialPort
+
+private const val SHIM = """<script>
+(() => {
+  let ctl = null;
+  const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const text = a => { let s = ''; for (const b of a) s += String.fromCharCode(b); return btoa(s); };
+  const port = {
+    readable: null, writable: null,
+    getInfo: () => ({ usbVendorId: 1155, usbProductId: 22314 }),
+    async open() {
+      this.readable = new ReadableStream({ start: c => { ctl = c; }, cancel: () => { ctl = null; } });
+      const error = Usb.open();
+      if (error) throw new Error(error);
+      this.writable = new WritableStream({ write: a => {
+        const e = Usb.write(text(new Uint8Array(a.buffer || a, a.byteOffset || 0, a.byteLength)));
+        if (e) throw new Error(e);
+      } });
+    },
+    async close() { ctl = null; Usb.close(); this.readable = this.writable = null; },
+    async setSignals() {}, async forget() {},
+    addEventListener() {}, removeEventListener() {}
+  };
+  window.__rx = s => { if (ctl) ctl.enqueue(bytes(s)); };
+  window.__err = () => { if (ctl) { ctl.error(new Error('USB disconnected')); ctl = null; } };
+  const serial = new EventTarget();
+  serial.getPorts = async () => Usb.state() === 2 ? [port] : [];
+  serial.requestPort = async () => {
+    if (Usb.state() === 1) Usb.ask();
+    for (let i = 0; i < 60 && Usb.state() === 1; i++) await new Promise(r => setTimeout(r, 500));
+    if (Usb.state() !== 2) throw new DOMException('No port selected', 'NotFoundError');
+    return port;
+  };
+  Object.defineProperty(navigator, 'serial', { value: serial, configurable: true });
+})();
+</script>"""
+
+class PanelActivity : Activity() {
+    private lateinit var web: WebView
+    private val usb by lazy { getSystemService(Context.USB_SERVICE) as UsbManager }
+    @Volatile private var port: UsbSerialPort? = null
+
+    private fun device(): UsbDevice? = usb.deviceList.values.firstOrNull { it.vendorId == 0x0483 }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        web = WebView(this)
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
+        web.webChromeClient = WebChromeClient()
+        web.addJavascriptInterface(Bridge(), "Usb")
+        WebView.setWebContentsDebuggingEnabled(true)
+        setContentView(web)
+        var html = assets.open("openosc-panel.html").bufferedReader().use { it.readText() }
+        html = html.replace(Regex("<meta[^>]*name=[\"']?viewport[^>]*>"), "")
+        html = html.replaceFirst("<head>", "<head><meta name=\"viewport\" content=\"width=1280\">" + SHIM)
+        web.loadDataWithBaseURL("https://panel.local/", html, "text/html", "utf-8", null)
+    }
+
+    override fun onDestroy() {
+        closePort()
+        web.destroy()
+        super.onDestroy()
+    }
+
+    private fun closePort() {
+        val p = port
+        port = null
+        try { p?.close() } catch (_: Exception) {}
+    }
+
+    private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
+
+    inner class Bridge {
+        // 0: cihaz yok, 1: izin gerekli, 2: hazır
+        @JavascriptInterface
+        fun state(): Int {
+            val d = device() ?: return 0
+            return if (usb.hasPermission(d)) 2 else 1
+        }
+
+        @JavascriptInterface
+        fun ask() {
+            val d = device() ?: return
+            val intent = Intent("org.zoyigui.android.USB").setPackage(packageName)
+            usb.requestPermission(d, PendingIntent.getBroadcast(this@PanelActivity, 0, intent, PendingIntent.FLAG_IMMUTABLE))
+        }
+
+        @JavascriptInterface
+        fun open(): String {
+            closePort()
+            return try {
+                val d = device() ?: return "USB cihazı bulunamadı"
+                val connection = usb.openDevice(d) ?: return "USB açılamadı"
+                val p = CdcAcmSerialDriver(d).ports[0]
+                p.open(connection)
+                p.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+                p.dtr = true
+                port = p
+                Thread { read(p) }.start()
+                ""
+            } catch (e: Exception) {
+                e.message ?: "USB hatası"
+            }
+        }
+
+        private fun read(p: UsbSerialPort) {
+            val buffer = ByteArray(16384)
+            try {
+                while (port === p) {
+                    val n = p.read(buffer, 100)
+                    if (n > 0) js("__rx('" + Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP) + "')")
+                }
+            } catch (_: Exception) {
+                if (port === p) js("__err()")
+            }
+        }
+
+        @JavascriptInterface
+        fun write(data: String): String = try {
+            port!!.write(Base64.decode(data, Base64.NO_WRAP), 1000)
+            ""
+        } catch (e: Exception) {
+            e.message ?: "Yazma hatası"
+        }
+
+        @JavascriptInterface
+        fun close() = closePort()
+    }
+}
