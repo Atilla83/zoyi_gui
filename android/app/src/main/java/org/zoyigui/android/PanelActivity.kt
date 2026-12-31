@@ -144,7 +144,7 @@ class PanelActivity : Activity() {
             val buffer = ByteArray(16384)
             try {
                 while (port === p) {
-                    val n = p.read(buffer, 100)
+                    val n = p.read(buffer, 10)
                     if (n > 0) js("__rx('" + Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP) + "')")
                 }
             } catch (_: Exception) {
