@@ -9,6 +9,8 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.util.Base64
+import android.view.View
+import android.widget.Toast
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -47,6 +49,16 @@ private const val SHIM = """<script>
     if (Usb.state() !== 2) throw new DOMException('No port selected', 'NotFoundError');
     return port;
   };
+  const click = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (!this.download || !this.href.startsWith('blob:')) return click.call(this);
+    const name = this.download;
+    fetch(this.href).then(r => r.blob()).then(b => {
+      const f = new FileReader();
+      f.onload = () => Usb.save(name, f.result.slice(f.result.indexOf(',') + 1));
+      f.readAsDataURL(b);
+    });
+  };
   Object.defineProperty(navigator, 'serial', { value: serial, configurable: true });
 })();
 </script>"""
@@ -75,25 +87,54 @@ class PanelActivity : Activity() {
         web.addJavascriptInterface(Bridge(), "Usb")
         WebView.setWebContentsDebuggingEnabled(true)
         setContentView(web)
-        var html = assets.open("openosc-panel.html").bufferedReader().use { it.readText() }
+        var html = try {
+            assets.open("openosc-panel.html").bufferedReader().use { it.readText() }
+        } catch (e: Exception) {
+            web.loadData("openosc-panel.html bulunamadi", "text/plain", "utf-8")
+            return
+        }
         html = html.replace(Regex("<meta[^>]*name=[\"']?viewport[^>]*>"), "")
         html = html.replaceFirst("<head>", "<head><meta name=\"viewport\" content=\"width=1280\">" + SHIM)
         web.loadDataWithBaseURL("https://panel.local/", html, "text/html", "utf-8", null)
     }
 
+    private var pending: ByteArray? = null
+
+    @Suppress("DEPRECATION")
+    private fun saveFile(name: String, data: ByteArray) {
+        pending = data
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/octet-stream")
+            .putExtra(Intent.EXTRA_TITLE, name)
+        startActivityForResult(intent, 1)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, intent: Intent?) {
+        val uri = intent?.data
+        val data = pending
+        pending = null
+        if (request != 1 || result != RESULT_OK || uri == null || data == null) return
+        val message = try {
+            contentResolver.openOutputStream(uri)!!.use { it.write(data) }
+            "Kaydedildi"
+        } catch (e: Exception) {
+            "Kaydedilemedi: " + e.message
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
     @Suppress("DEPRECATION")
     override fun onWindowFocusChanged(hasFocus: Boolean) {
-    super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) window.decorView.systemUiVisibility =
-        android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-        android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
-        android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-        android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-        android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-        android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-}
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+    }
 
-  override fun onDestroy() {
+    override fun onDestroy() {
         closePort()
         web.destroy()
         super.onDestroy()
@@ -162,5 +203,11 @@ class PanelActivity : Activity() {
 
         @JavascriptInterface
         fun close() = closePort()
+
+        @JavascriptInterface
+        fun save(name: String, data: String) {
+            val bytes = Base64.decode(data, Base64.DEFAULT)
+            runOnUiThread { saveFile(name, bytes) }
+        }
     }
 }
